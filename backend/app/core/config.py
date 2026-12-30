@@ -14,9 +14,14 @@ class Settings(BaseSettings):
     )
 
     DIAG_MODE: str = "SIMULATOR"  # SIMULATOR | ELM327 | HIL_ESP32
-    ELM327_PORT: str = "COM3"
+    ELM327_PORT: str = "socket://host.docker.internal:35000"
     ELM327_BAUDRATE: int = 38400
 
+    # Gemini AI (ưu tiên chính)
+    GEMINI_API_KEY: str = "AIzaSyC4GEgwXkDbZJjjbtMnWsxNZbU0aTH-tM0"
+    GEMINI_MODEL: str = "gemini-2.5-flash"
+
+    # OpenAI-compatible (dự phòng tùy chọn)
     LLM_API_KEY: str = ""
     LLM_BASE_URL: str = "https://api.openai.com/v1"
     LLM_MODEL: str = "gpt-4o-mini"

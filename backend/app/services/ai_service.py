@@ -1,11 +1,14 @@
+import asyncio
 import json
 from typing import Any, Dict, List
 import httpx
+from google import genai
+from google.genai import types
 from app.core.config import settings
 
 
 class DiagnosticAIService:
-    """Phân tích mã lỗi DTC + Freeze-Frame bằng LLM, tự động dự phòng bằng Rule Engine khi không có API Key."""
+    """Phân tích mã lỗi DTC + Freeze-Frame bằng Gemini AI, tự động dự phòng bằng Rule Engine khi không có API Key."""
 
     RULE_KNOWLEDGE_BASE: Dict[str, Dict[str, Any]] = {
         "P0171": {
@@ -70,12 +73,75 @@ class DiagnosticAIService:
         },
     }
 
+    @staticmethod
+    def _build_prompt(
+        dtc_records: List[Dict[str, Any]],
+        freeze_frame: Dict[str, Any],
+    ) -> str:
+        return (
+            "Bạn là kỹ sư chẩn đoán ô tô bậc thầy (Master Automotive Diagnostic Technician). "
+            "Hãy phân tích chéo danh sách mã lỗi DTC và dữ liệu Freeze-Frame dưới đây bằng tiếng Việt kỹ thuật chính xác, ngắn gọn.\n"
+            "Bắt buộc trả về DUY NHẤT một đối tượng JSON hợp lệ gồm đúng 4 khóa:\n"
+            '- "summary": string (tóm tắt nguyên nhân gốc rễ và mối liên hệ giữa các mã lỗi).\n'
+            '- "severity": chỉ chọn 1 trong 4 giá trị "LOW", "MEDIUM", "HIGH", "CRITICAL".\n'
+            '- "freeze_frame_insights": mảng chuỗi (list[str]) nhận xét các thông số bất thường (RPM, nhiệt độ nước làm mát, điện áp ắc quy, STFT/LTFT).\n'
+            '- "repair_checklist": mảng đối tượng gồm {"dtc_code": "mã lỗi hoặc GENERAL", "task": "bước kiểm tra cụ thể kèm tiêu chuẩn đo lường"}.\n\n'
+            f"Danh sách DTC: {json.dumps(dtc_records, ensure_ascii=False)}\n"
+            f"Dữ liệu Freeze-Frame: {json.dumps(freeze_frame, ensure_ascii=False)}"
+        )
+
+    @staticmethod
+    def _normalize_ai_payload(parsed: Dict[str, Any], engine_label: str) -> Dict[str, Any]:
+        severity = str(parsed.get("severity", "MEDIUM")).upper()
+        if severity not in {"LOW", "MEDIUM", "HIGH", "CRITICAL"}:
+            severity = "MEDIUM"
+
+        insights = parsed.get("freeze_frame_insights")
+        if not isinstance(insights, list) or not insights:
+            insights = ["Các thông số Freeze-Frame đã được phân tích bởi AI."]
+        else:
+            insights = [str(item) for item in insights]
+
+        raw_checklist = parsed.get("repair_checklist")
+        checklist: List[Dict[str, str]] = []
+        if isinstance(raw_checklist, list):
+            for step in raw_checklist:
+                if isinstance(step, dict) and step.get("task"):
+                    checklist.append(
+                        {
+                            "dtc_code": str(step.get("dtc_code", "GENERAL")).upper(),
+                            "task": str(step["task"]),
+                        }
+                    )
+        if not checklist:
+            checklist.append(
+                {"dtc_code": "GENERAL", "task": "Kiểm tra trực quan hệ thống liên quan và xóa lỗi chạy thử."}
+            )
+
+        return {
+            "engine": engine_label,
+            "severity": severity,
+            "summary": str(parsed.get("summary", "Đã hoàn tất phân tích chẩn đoán AI.")),
+            "freeze_frame_insights": insights,
+            "repair_checklist": checklist,
+        }
+
     @classmethod
     async def analyze(
         cls,
         dtc_records: List[Dict[str, Any]],
         freeze_frame: Dict[str, Any],
     ) -> Dict[str, Any]:
+        # 1. Ưu tiên Gemini API
+        if settings.GEMINI_API_KEY.strip():
+            try:
+                return await cls._analyze_with_gemini(dtc_records, freeze_frame)
+            except Exception as exc:
+                fallback = cls._analyze_with_rules(dtc_records, freeze_frame)
+                fallback["engine"] = f"RULE_FALLBACK (Gemini lỗi: {type(exc).__name__})"
+                return fallback
+
+        # 2. Dự phòng OpenAI-compatible (nếu cấu hình)
         if settings.LLM_API_KEY.strip():
             try:
                 return await cls._analyze_with_llm(dtc_records, freeze_frame)
@@ -84,7 +150,38 @@ class DiagnosticAIService:
                 fallback["engine"] = f"RULE_FALLBACK (LLM lỗi: {type(exc).__name__})"
                 return fallback
 
+        # 3. Bộ luật chuyên gia nội bộ (offline)
         return cls._analyze_with_rules(dtc_records, freeze_frame)
+
+    @classmethod
+    async def _analyze_with_gemini(
+        cls,
+        dtc_records: List[Dict[str, Any]],
+        freeze_frame: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        prompt = cls._build_prompt(dtc_records, freeze_frame)
+
+        def _call_gemini() -> str:
+            client = genai.Client(api_key=settings.GEMINI_API_KEY.strip())
+            response = client.models.generate_content(
+                model=settings.GEMINI_MODEL,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    temperature=0.2,
+                ),
+            )
+            return response.text or "{}"
+
+        raw_text = await asyncio.to_thread(_call_gemini)
+        cleaned = raw_text.strip()
+        if cleaned.startswith("```"):
+            cleaned = cleaned.strip("`")
+            if cleaned.startswith("json"):
+                cleaned = cleaned[4:].strip()
+
+        parsed = json.loads(cleaned)
+        return cls._normalize_ai_payload(parsed, f"GEMINI ({settings.GEMINI_MODEL})")
 
     @classmethod
     async def _analyze_with_llm(
@@ -92,13 +189,7 @@ class DiagnosticAIService:
         dtc_records: List[Dict[str, Any]],
         freeze_frame: Dict[str, Any],
     ) -> Dict[str, Any]:
-        prompt = (
-            "Bạn là kỹ sư chẩn đoán ô tô bậc thầy. Phân tích danh sách mã lỗi DTC và thông số Freeze-Frame sau, "
-            "trả về JSON thuần gồm các khóa: summary (string), severity (LOW|MEDIUM|HIGH|CRITICAL), "
-            "freeze_frame_insights (list[str]), repair_checklist (list[object gồm dtc_code, task]).\n"
-            f"DTC: {json.dumps(dtc_records, ensure_ascii=False)}\n"
-            f"Freeze-Frame: {json.dumps(freeze_frame, ensure_ascii=False)}"
-        )
+        prompt = cls._build_prompt(dtc_records, freeze_frame)
         headers = {
             "Authorization": f"Bearer {settings.LLM_API_KEY.strip()}",
             "Content-Type": "application/json",
@@ -118,8 +209,7 @@ class DiagnosticAIService:
             resp.raise_for_status()
             content = resp.json()["choices"][0]["message"]["content"]
             parsed = json.loads(content)
-            parsed["engine"] = f"LLM ({settings.LLM_MODEL})"
-            return parsed
+            return cls._normalize_ai_payload(parsed, f"LLM ({settings.LLM_MODEL})")
 
     @classmethod
     def _analyze_with_rules(

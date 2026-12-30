@@ -2,3 +2,19 @@ lệnh bật môi trường ảo (venv)
 .\.venv\Scripts\Activate.ps1
 lệnh tạo frontend
 New-Item -ItemType Directory -Force -Path "src\services", "src\components" | Out-Null; New-Item -ItemType File -Force -Path ".env", "src\services\api.js", "src\components\LiveTelemetryTab.jsx", "src\components\DiagnosticsTab.jsx", "src\components\ChecklistTab.jsx", "src\components\ActuatorsTab.jsx", "src\components\MaintenanceTab.jsx" | Out-Null
+
+lệnh chạy uvicorn 
+uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
+
+lệnh chạy frontend
+npm run dev 
+
+lệnh chạy bộ giả lập ELM327:
+python backend/tools/virtual_elm327.py
+
+Lưu lại phiên bản đã chỉnh sửa và đẩy lên github
+cd C:\Users\HOANGBINH\projects\autodiag-mvp
+git status
+git add .
+git commit -m "feat(stage-5a): integrate Gemini AI diagnostic engine and SIL ELM327 emulator"
+git push
